@@ -5,7 +5,7 @@ import React from 'react';
 
 interface SaveDialogProps {
   show: boolean;
-  onSave: () => void;
+  onSave: () => void | Promise<void>;
   onDontSave: () => void;
   onCancel: () => void;
 }
@@ -30,19 +30,19 @@ export const SaveDialog: React.FC<SaveDialogProps> = ({ show, onSave, onDontSave
         <div className="flex gap-3 justify-end">
           <button
             className="px-5 py-2.5 rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 font-medium transition-colors"
-            onClick={onDontSave}
+            onClick={() => onDontSave()}
           >
             ไม่บันทึก
           </button>
           <button
             className="px-5 py-2.5 rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 font-medium transition-colors"
-            onClick={onCancel}
+            onClick={() => onCancel()}
           >
             ยกเลิก
           </button>
           <button
             className="px-5 py-2.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 font-medium transition-colors shadow-sm"
-            onClick={onSave}
+            onClick={() => { void onSave(); }}
           >
             บันทึก
           </button>

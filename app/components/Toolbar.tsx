@@ -10,6 +10,12 @@ interface ToolbarProps {
   onUploadPDF: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onLoadJSON: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onSaveJSON: () => void;
+  onSaveAsJSON: () => void;
+  embedPdfInProject: boolean;
+  onToggleEmbedPdf: () => void;
+  autoSaveEnabled: boolean;
+  onToggleAutoSave: () => void;
+  saveStatus: 'idle' | 'saving' | 'saved';
   onClearCache: () => void;
   onClosePDF: () => void;
 }
@@ -21,6 +27,12 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onUploadPDF,
   onLoadJSON,
   onSaveJSON,
+  onSaveAsJSON,
+  embedPdfInProject,
+  onToggleEmbedPdf,
+  autoSaveEnabled,
+  onToggleAutoSave,
+  saveStatus,
   onClearCache,
   onClosePDF,
 }) => {
@@ -57,18 +69,49 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <div className="w-px h-6 bg-gray-600 mx-1" />
             
             <button
+              type="button"
               className="px-3 py-1.5 rounded hover:bg-gray-700 text-gray-200 text-sm transition-colors flex items-center gap-2"
-              onClick={onSaveJSON}
+              onClick={() => onSaveJSON()}
             >
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" />
               </svg>
-              Save Project
+              Save
             </button>
 
             <button
+              type="button"
               className="px-3 py-1.5 rounded hover:bg-gray-700 text-gray-200 text-sm transition-colors flex items-center gap-2"
-              onClick={onClearCache}
+              onClick={() => onSaveAsJSON()}
+            >
+              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
+              </svg>
+              Save As
+            </button>
+
+            <button
+              type="button"
+              className={`px-3 py-1.5 rounded text-sm transition-colors flex items-center gap-2 ${embedPdfInProject ? 'bg-emerald-600 text-white hover:bg-emerald-500' : 'bg-gray-700 text-gray-200 hover:bg-gray-600'}`}
+              onClick={() => onToggleEmbedPdf()}
+            >
+              <span className={`w-2 h-2 rounded-full ${embedPdfInProject ? 'bg-emerald-200' : 'bg-gray-400'}`}></span>
+              Embed PDF
+            </button>
+
+            <button
+              type="button"
+              className={`px-3 py-1.5 rounded text-sm transition-colors flex items-center gap-2 ${autoSaveEnabled ? 'bg-blue-600 text-white hover:bg-blue-500' : 'bg-gray-700 text-gray-200 hover:bg-gray-600'}`}
+              onClick={() => onToggleAutoSave()}
+            >
+              <span className={`w-2 h-2 rounded-full ${autoSaveEnabled ? 'bg-emerald-300' : 'bg-gray-400'}`}></span>
+              Auto Save
+            </button>
+
+            <button
+              type="button"
+              className="px-3 py-1.5 rounded hover:bg-gray-700 text-gray-200 text-sm transition-colors flex items-center gap-2"
+              onClick={() => onClearCache()}
               title="Clear browser cache"
             >
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -78,8 +121,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             </button>
 
             <button
+              type="button"
               className="px-3 py-1.5 rounded hover:bg-red-700 bg-red-600 text-white text-sm transition-colors flex items-center gap-2"
-              onClick={onClosePDF}
+              onClick={() => onClosePDF()}
             >
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
@@ -99,6 +143,15 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <span className="font-medium truncate max-w-xs">{pdfFileName}</span>
           {hasUnsavedChanges && (
             <span className="w-2 h-2 rounded-full bg-orange-500 animate-pulse" title="Unsaved changes" />
+          )}
+          {saveStatus !== 'idle' && (
+            <span className="text-xs text-gray-300">{saveStatus === 'saving' ? 'Saving…' : 'Saved'}</span>
+          )}
+          <span className={`text-xs ${embedPdfInProject ? 'text-emerald-300' : 'text-gray-400'}`}>
+            {embedPdfInProject ? 'PDF Embedded' : 'PDF External'}
+          </span>
+          {autoSaveEnabled && (
+            <span className="text-xs text-emerald-300">Auto Save On</span>
           )}
         </div>
       )}

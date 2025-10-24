@@ -103,9 +103,16 @@ export default function PdfCoordinateViewer() {
   const [editingPositions, setEditingPositions] = useState<{ [key: string]: { x: string; y: string } }>({});
   const [pendingJsonData, setPendingJsonData] = useState<SavedProject | null>(null);
   const [isAwaitingPdfLink, setIsAwaitingPdfLink] = useState<boolean>(false);
+  const [projectFileName, setProjectFileName] = useState<string | null>(null);
+  const [projectFileHandle, setProjectFileHandle] = useState<FileSystemFileHandle | null>(null);
+  const [isAutoSaveEnabled, setIsAutoSaveEnabled] = useState<boolean>(false);
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [hasEverSavedProject, setHasEverSavedProject] = useState<boolean>(false);
+  const [embedPdfInProject, setEmbedPdfInProject] = useState<boolean>(true);
 
   // Drag State
   const [dragging, setDragging] = useState<string | null>(null);
+  const [panning, setPanning] = useState(false);
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [draggedItem, setDraggedItem] = useState<string | null>(null);
   const [dragOverItem, setDragOverItem] = useState<string | null>(null);
@@ -121,6 +128,8 @@ export default function PdfCoordinateViewer() {
   const pdfImageRef = useRef<ImageData | null>(null);
   const renderTextOverlaysRef = useRef<() => void>(() => {});
   const externalPdfInputRef = useRef<HTMLInputElement>(null);
+  const panStart = useRef({ left: 0, top: 0 });
+  const downPosition = useRef({ x: 0, y: 0 });
   const triggerExternalPdfPicker = useCallback(() => {
     externalPdfInputRef.current?.click();
   }, []);
@@ -141,6 +150,158 @@ export default function PdfCoordinateViewer() {
       return null;
     });
   }, []);
+
+  const getSuggestedJsonName = useCallback(() => {
+    if (projectFileName && projectFileName.trim().length > 0) {
+      return projectFileName;
+    }
+    const base = pdfFileName.replace(/\.pdf$/i, '') || 'project';
+    return `${base}_coordinates.json`;
+  }, [projectFileName, pdfFileName]);
+
+  const buildProjectJSON = useCallback(() => {
+    if (!pdf) {
+      throw new Error('No PDF data available to save.');
+    }
+    if (embedPdfInProject && !pdfData) {
+      throw new Error('No PDF binary data available for embedding.');
+    }
+
+    const data: SavedProject = {
+      pdfIncluded: embedPdfInProject,
+      fileName: pdfFileName,
+      pageNumber,
+      scale,
+      points,
+    };
+
+    if (embedPdfInProject && pdfData) {
+      data.pdfData = bytesToBase64(pdfData);
+      data.pdfDataEncoding = 'base64';
+    }
+
+    return JSON.stringify(data, null, 2);
+  }, [pdf, pdfData, pdfFileName, pageNumber, scale, points, embedPdfInProject]);
+
+  const downloadProjectJson = useCallback((fileName: string, json: string) => {
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, []);
+
+  type JsonFilePickerOptions = {
+    suggestedName?: string;
+    types?: Array<{
+      description?: string;
+      accept: Record<string, string[]>;
+    }>;
+  };
+
+  type SaveOptions = {
+    saveAs?: boolean;
+    triggeredByAutoSave?: boolean;
+  };
+
+  const saveProjectToFile = useCallback(
+    async ({ saveAs = false, triggeredByAutoSave = false }: SaveOptions = {}) => {
+      if (!pdf || !pdfData) {
+        openNotification({
+          title: 'ไม่มีข้อมูล PDF',
+          message: 'กรุณาเปิดไฟล์ PDF ก่อนบันทึกโปรเจ็กต์',
+          tone: 'warning',
+        });
+        return false;
+      }
+
+      try {
+        if (!triggeredByAutoSave) {
+          setSaveStatus('saving');
+        }
+        const json = buildProjectJSON();
+        const suggestedName = getSuggestedJsonName();
+        const supportsFilePicker =
+          typeof window !== 'undefined' && 'showSaveFilePicker' in window;
+
+        if (supportsFilePicker) {
+          let handle = projectFileHandle;
+          if (saveAs || !handle) {
+          const picker = await (window as unknown as {
+            showSaveFilePicker: (options?: JsonFilePickerOptions) => Promise<FileSystemFileHandle>;
+          }).showSaveFilePicker({
+              suggestedName,
+              types: [
+                {
+                  description: 'JSON',
+                  accept: { 'application/json': ['.json'] },
+                },
+              ],
+            });
+            handle = picker;
+            setProjectFileHandle(picker);
+            setProjectFileName(picker.name);
+          }
+
+          if (handle) {
+            const writable = await handle.createWritable();
+            await writable.write(json);
+            await writable.close();
+          }
+        } else {
+          setProjectFileHandle(null);
+          let fileName = suggestedName;
+          if (saveAs || !projectFileName) {
+            if (triggeredByAutoSave) {
+              return false;
+            }
+            const userInput = window.prompt('Enter project file name', suggestedName);
+            if (!userInput) {
+              setSaveStatus('idle');
+              return false;
+            }
+            fileName = userInput.endsWith('.json') ? userInput : `${userInput}.json`;
+            setProjectFileName(fileName);
+          }
+
+          downloadProjectJson(fileName, json);
+        }
+
+        setHasUnsavedChanges(false);
+        setHasEverSavedProject(true);
+        setSaveStatus('saved');
+        if (!triggeredByAutoSave) {
+          setTimeout(() => setSaveStatus('idle'), 2000);
+        }
+        return true;
+      } catch (error: unknown) {
+        if (!(error instanceof DOMException && error.name === 'AbortError')) {
+          console.error('Failed to save project:', error);
+          if (!triggeredByAutoSave) {
+            openNotification({
+              title: 'บันทึกโปรเจ็กต์ไม่สำเร็จ',
+              message: 'ไม่สามารถบันทึกไฟล์ JSON ได้ กรุณาลองใหม่อีกครั้ง',
+              tone: 'error',
+            });
+          }
+        }
+        setSaveStatus('idle');
+        return false;
+      }
+    },
+    [
+      pdf,
+      pdfData,
+      buildProjectJSON,
+      getSuggestedJsonName,
+      projectFileHandle,
+      projectFileName,
+      downloadProjectJson,
+      openNotification,
+    ]
+  );
 
   // Initialize PDF.js worker
   useEffect(() => {
@@ -211,6 +372,50 @@ export default function PdfCoordinateViewer() {
       }
     }
   }, [pdf, pdfData, pdfFileName, pageNumber, scale, isLoaded]);
+
+  // Reset save status when changes occur
+  useEffect(() => {
+    if (hasUnsavedChanges) {
+      setSaveStatus('idle');
+    }
+  }, [hasUnsavedChanges]);
+
+  // Auto save when enabled and possible
+  useEffect(() => {
+    if (
+      !isAutoSaveEnabled ||
+      !hasUnsavedChanges ||
+      !pdf ||
+      !pdfData ||
+      !projectFileHandle
+    ) {
+      return;
+    }
+
+    if (typeof window === 'undefined' || !('showSaveFilePicker' in window)) {
+      return;
+    }
+
+    setSaveStatus('saving');
+    const timeoutId = window.setTimeout(() => {
+      void saveProjectToFile({ triggeredByAutoSave: true });
+    }, 1500);
+
+    return () => window.clearTimeout(timeoutId);
+  }, [isAutoSaveEnabled, hasUnsavedChanges, pdf, pdfData, projectFileHandle, saveProjectToFile]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      const hasWork = hasUnsavedChanges || points.length > 0 || pdf !== null;
+      if (!hasEverSavedProject && hasWork) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasEverSavedProject, hasUnsavedChanges, points, pdf]);
 
   // Load PDF from ArrayBuffer
   const loadPDFFromArrayBuffer = async (
@@ -451,7 +656,7 @@ export default function PdfCoordinateViewer() {
         const point = points.find(p => p.id === selectedPoint);
         if (!point) return;
 
-        const step = e.shiftKey ? 10 : 1;
+        const step = e.shiftKey ? 10 : 0.25;
         let newXMm = point.xMm;
         let newYMm = point.yMm;
 
@@ -505,6 +710,12 @@ export default function PdfCoordinateViewer() {
       setHistoryIndex(-1);
       setSelectionOrigin(null);
       setSelectedPoint(null);
+      setProjectFileName(null);
+      setProjectFileHandle(null);
+      setHasEverSavedProject(false);
+      setIsAutoSaveEnabled(false);
+      setEmbedPdfInProject(true);
+      setSaveStatus('idle');
     } catch (error) {
       console.error('Failed to upload PDF:', error);
       openNotification({
@@ -523,6 +734,16 @@ export default function PdfCoordinateViewer() {
     try {
       const text = await file.text();
       const data: SavedProject = JSON.parse(text);
+      const loadedFileName = file.name.endsWith('.json') ? file.name : `${file.name}.json`;
+      setProjectFileName(loadedFileName);
+      setProjectFileHandle(null);
+      setIsAutoSaveEnabled(false);
+      setSaveStatus('idle');
+
+      const embeddedPdfPresent =
+        (Array.isArray(data.pdfData) && data.pdfData.length > 0) ||
+        (typeof data.pdfData === 'string' && data.pdfData.trim().length > 0);
+      const embedFlag = Boolean(data.pdfIncluded ?? embeddedPdfPresent);
 
       const pdfBytes = decodePdfBytes(data);
 
@@ -534,13 +755,8 @@ export default function PdfCoordinateViewer() {
           fileName: fallbackName,
         });
         setIsAwaitingPdfLink(true);
-        openNotification({
-          title: 'ต้องเลือกไฟล์ PDF',
-          message: 'JSON นี้ไม่มีไฟล์ PDF กรุณาเลือกไฟล์ PDF ที่ต้องการจับคู่',
-          tone: 'warning',
-          confirmLabel: 'เลือกไฟล์ PDF',
-          onConfirm: triggerExternalPdfPicker,
-        });
+        setEmbedPdfInProject(false);
+        triggerExternalPdfPicker();
         inputEl.value = '';
         return;
       }
@@ -560,6 +776,8 @@ export default function PdfCoordinateViewer() {
       setSelectionOrigin(null);
       setSelectedPoint(null);
       setHasUnsavedChanges(false);
+      setHasEverSavedProject(true);
+      setEmbedPdfInProject(embedFlag);
       setPendingJsonData(null);
       setIsAwaitingPdfLink(false);
     } catch (error) {
@@ -606,6 +824,11 @@ export default function PdfCoordinateViewer() {
       setSelectionOrigin(null);
       setSelectedPoint(null);
       setHasUnsavedChanges(false);
+      setProjectFileHandle(null);
+      setHasEverSavedProject(true);
+      setIsAutoSaveEnabled(false);
+      setEmbedPdfInProject(false);
+      setSaveStatus('idle');
       setPendingJsonData(null);
       setIsAwaitingPdfLink(false);
     } catch (error) {
@@ -628,37 +851,74 @@ export default function PdfCoordinateViewer() {
     }
   };
 
-  const handleSaveJSON = () => {
-    if (!pdf || !pdfData) return;
+  const handleSaveJSON = useCallback(async () => {
+    const success = await saveProjectToFile();
+    return success;
+  }, [saveProjectToFile]);
 
-    try {
-      const data = {
-        pdfData: bytesToBase64(pdfData),
-        pdfDataEncoding: 'base64' as const,
-        fileName: pdfFileName,
-        pageNumber: pageNumber,
-        scale: scale,
-        points: points
-      };
+  const handleSaveAsJSON = useCallback(async () => {
+    const success = await saveProjectToFile({ saveAs: true });
+    return success;
+  }, [saveProjectToFile]);
 
-      const json = JSON.stringify(data, null, 2);
-      const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${pdfFileName.replace('.pdf', '')}_coordinates.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setHasUnsavedChanges(false);
-    } catch (error) {
-      console.error('Failed to save JSON:', error);
-      openNotification({
-        title: 'บันทึก JSON ไม่สำเร็จ',
-        message: 'Failed to save JSON. The PDF data may be corrupted.',
-        tone: 'error',
-      });
+  const handleToggleAutoSave = useCallback(async () => {
+    const supportsFilePicker =
+      typeof window !== 'undefined' && 'showSaveFilePicker' in window;
+
+    if (isAutoSaveEnabled) {
+      setIsAutoSaveEnabled(false);
+      setSaveStatus('idle');
+      return;
     }
-  };
+
+    if (!supportsFilePicker) {
+      openNotification({
+        title: 'Auto Save ไม่รองรับ',
+        message: 'Auto Save ใช้ได้เฉพาะบนเบราว์เซอร์ที่รองรับ File System Access API (เช่น Chrome หรือ Edge)',
+        tone: 'warning',
+      });
+      return;
+    }
+
+    if (!projectFileHandle) {
+      const success = await saveProjectToFile({ saveAs: true });
+      if (!success) {
+        return;
+      }
+    }
+
+    setIsAutoSaveEnabled(true);
+    if (!hasUnsavedChanges) {
+      setSaveStatus('saved');
+    }
+  }, [isAutoSaveEnabled, projectFileHandle, saveProjectToFile, openNotification, hasUnsavedChanges]);
+
+  const handleSaveProjectClick = useCallback(() => {
+    void handleSaveJSON();
+  }, [handleSaveJSON]);
+
+  const handleSaveAsProjectClick = useCallback(() => {
+    void handleSaveAsJSON();
+  }, [handleSaveAsJSON]);
+
+  const handleToggleAutoSaveClick = useCallback(() => {
+    void handleToggleAutoSave();
+  }, [handleToggleAutoSave]);
+
+  const handleToggleEmbedPdf = useCallback(() => {
+    setEmbedPdfInProject((prev) => {
+      const next = !prev;
+      if (next !== prev) {
+        setHasUnsavedChanges(true);
+        setSaveStatus('idle');
+      }
+      return next;
+    });
+  }, [setHasUnsavedChanges, setSaveStatus]);
+
+  const handleToggleEmbedPdfClick = useCallback(() => {
+    handleToggleEmbedPdf();
+  }, [handleToggleEmbedPdf]);
 
   const handleClearCache = () => {
     setPdf(null);
@@ -671,6 +931,13 @@ export default function PdfCoordinateViewer() {
     setHistory([]);
     setHistoryIndex(-1);
     setSelectedPoint(null);
+    setSelectionOrigin(null);
+    setProjectFileName(null);
+    setProjectFileHandle(null);
+    setHasEverSavedProject(false);
+    setIsAutoSaveEnabled(false);
+    setEmbedPdfInProject(true);
+    setSaveStatus('idle');
 
     if (typeof window !== 'undefined') {
       try {
@@ -743,6 +1010,20 @@ export default function PdfCoordinateViewer() {
     const xCss = clamp(e.clientX - rect.left, 0, rect.width);
     const yCss = clamp(e.clientY - rect.top, 0, rect.height);
 
+    if (panning) {
+      const container = canvasScrollRef.current;
+      if (container) {
+        canvas.style.cursor = 'grabbing';
+        const deltaX = downPosition.current.x - e.clientX;
+        const deltaY = downPosition.current.y - e.clientY;
+        const maxLeft = Math.max(container.scrollWidth - container.clientWidth, 0);
+        const maxTop = Math.max(container.scrollHeight - container.clientHeight, 0);
+        container.scrollLeft = clamp(panStart.current.left + deltaX, 0, maxLeft);
+        container.scrollTop = clamp(panStart.current.top + deltaY, 0, maxTop);
+      }
+      return;
+    }
+
     if (dragging) {
       const newXPt = (xCss - dragOffset.x) / scale;
       const newYPt = (yCss - dragOffset.y) / scale;
@@ -764,6 +1045,20 @@ export default function PdfCoordinateViewer() {
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button === 1) {
+      const container = canvasScrollRef.current;
+      if (container) {
+        e.preventDefault();
+        panStart.current = { left: container.scrollLeft, top: container.scrollTop };
+        downPosition.current = { x: e.clientX, y: e.clientY };
+        setPanning(true);
+        if (canvasRef.current) {
+          canvasRef.current.style.cursor = 'grabbing';
+        }
+      }
+      return;
+    }
+
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -786,10 +1081,21 @@ export default function PdfCoordinateViewer() {
   };
 
   const handlePointerUp = () => {
+    if (panning) {
+      setPanning(false);
+      if (canvasRef.current) {
+        canvasRef.current.style.cursor = 'crosshair';
+      }
+      return;
+    }
+
     if (dragging) {
       saveToHistory(points);
     }
     setDragging(null);
+    if (canvasRef.current) {
+      canvasRef.current.style.cursor = 'crosshair';
+    }
   };
 
   const handleClickSavePoint = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -980,10 +1286,12 @@ export default function PdfCoordinateViewer() {
       {/* Save Dialog */}
       <SaveDialog
         show={showSaveDialog}
-        onSave={() => {
-          handleSaveJSON();
-          setShowSaveDialog(false);
-          handleClearCache();
+        onSave={async () => {
+          const success = await handleSaveJSON();
+          if (success) {
+            setShowSaveDialog(false);
+            handleClearCache();
+          }
         }}
         onDontSave={() => {
           setShowSaveDialog(false);
@@ -1041,7 +1349,13 @@ export default function PdfCoordinateViewer() {
         hasPdf={!!pdf}
         onUploadPDF={handleUploadPDF}
         onLoadJSON={handleLoadJSON}
-        onSaveJSON={handleSaveJSON}
+        onSaveJSON={handleSaveProjectClick}
+        onSaveAsJSON={handleSaveAsProjectClick}
+        embedPdfInProject={embedPdfInProject}
+        onToggleEmbedPdf={handleToggleEmbedPdfClick}
+        autoSaveEnabled={isAutoSaveEnabled}
+        onToggleAutoSave={handleToggleAutoSaveClick}
+        saveStatus={saveStatus}
         onClearCache={handleClearCache}
         onClosePDF={handleClosePDF}
       />
@@ -1076,6 +1390,10 @@ export default function PdfCoordinateViewer() {
           onPointerLeave={() => {
             setHovering(false);
             setDragging(null);
+            setPanning(false);
+            if (canvasRef.current) {
+              canvasRef.current.style.cursor = 'crosshair';
+            }
           }}
           onPointerDown={handlePointerDown}
           onPointerUp={handlePointerUp}
