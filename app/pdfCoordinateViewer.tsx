@@ -3,7 +3,7 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
 import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
 import "pdfjs-dist/web/pdf_viewer.css";
-import type { PDFDocumentProxy } from "pdfjs-dist";
+import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 
 // Import types
 import { Point, Coords, PDFCache, SavedProject, TextAlign, FontWeight } from './types/pdf-types';
@@ -109,6 +109,7 @@ export default function PdfCoordinateViewer() {
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [hasEverSavedProject, setHasEverSavedProject] = useState<boolean>(false);
   const [embedPdfInProject, setEmbedPdfInProject] = useState<boolean>(true);
+  const [showTextTools, setShowTextTools] = useState<boolean>(true);
 
   // Drag State
   const [dragging, setDragging] = useState<string | null>(null);
@@ -130,6 +131,8 @@ export default function PdfCoordinateViewer() {
   const externalPdfInputRef = useRef<HTMLInputElement>(null);
   const panStart = useRef({ left: 0, top: 0 });
   const downPosition = useRef({ x: 0, y: 0 });
+  const shouldCenterCanvasRef = useRef(false);
+  const renderTaskRef = useRef<ReturnType<PDFPageProxy['render']> | null>(null);
   const triggerExternalPdfPicker = useCallback(() => {
     externalPdfInputRef.current?.click();
   }, []);
@@ -433,6 +436,7 @@ export default function PdfCoordinateViewer() {
       setNumPages(_pdf.numPages);
       setPdfFileName(fileName);
       setPdfData(pdfBytes);
+    shouldCenterCanvasRef.current = true;
 
       if (restorePageNumber && restorePageNumber <= _pdf.numPages) {
         setPageNumber(restorePageNumber);
@@ -570,12 +574,37 @@ export default function PdfCoordinateViewer() {
       if (!ctx) return;
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+      if (renderTaskRef.current) {
+        renderTaskRef.current.cancel();
+      }
+
+      const renderTask = page.render({ canvasContext: ctx, viewport, canvas });
+      renderTaskRef.current = renderTask;
+
+      try {
+        await renderTask.promise;
+      } catch (error) {
+        if ((error as { name?: string })?.name === 'RenderingCancelledException') {
+          return;
+        }
+        throw error;
+      } finally {
+        if (renderTaskRef.current === renderTask) {
+          renderTaskRef.current = null;
+        }
+      }
 
       pdfImageRef.current = ctx.getImageData(0, 0, canvas.width, canvas.height);
       renderTextOverlaysRef.current();
     };
     render();
+
+    return () => {
+      if (renderTaskRef.current) {
+        renderTaskRef.current.cancel();
+        renderTaskRef.current = null;
+      }
+    };
   }, [pdf, pageNumber, scale]);
 
   // Re-render text overlays
@@ -589,6 +618,23 @@ export default function PdfCoordinateViewer() {
       renderTextOverlaysRef.current();
     }
   }, [pdf, dragging, points, pageNumber, scale, showLabels, selectedPoint]);
+
+  useEffect(() => {
+    if (!shouldCenterCanvasRef.current) return;
+    if (typeof window === 'undefined') return;
+
+    const container = canvasScrollRef.current;
+    if (!container) return;
+
+    const rafId = window.requestAnimationFrame(() => {
+      const targetLeft = Math.max(0, (container.scrollWidth - container.clientWidth) / 2);
+      const targetTop = Math.max(0, (container.scrollHeight - container.clientHeight) / 2);
+      container.scrollTo({ left: targetLeft, top: targetTop });
+      shouldCenterCanvasRef.current = false;
+    });
+
+    return () => window.cancelAnimationFrame(rafId);
+  }, [pdf, pageNumber, scale, showTextTools]);
 
   // Save to history
   const saveToHistory = useCallback((newPoints: Point[]) => {
@@ -920,12 +966,17 @@ export default function PdfCoordinateViewer() {
     handleToggleEmbedPdf();
   }, [handleToggleEmbedPdf]);
 
+  const handleToggleTextTools = useCallback(() => {
+    setShowTextTools((prev) => !prev);
+  }, []);
+
   const handleClearCache = () => {
     setPdf(null);
     setNumPages(0);
     setPageNumber(1);
     setPdfFileName('');
     setPdfData(null);
+    shouldCenterCanvasRef.current = false;
     setHasUnsavedChanges(false);
     setPoints([]);
     setHistory([]);
@@ -1355,26 +1406,29 @@ export default function PdfCoordinateViewer() {
         onToggleEmbedPdf={handleToggleEmbedPdfClick}
         autoSaveEnabled={isAutoSaveEnabled}
         onToggleAutoSave={handleToggleAutoSaveClick}
-        saveStatus={saveStatus}
         onClearCache={handleClearCache}
         onClosePDF={handleClosePDF}
+        showTextTools={showTextTools}
+        onToggleTextTools={handleToggleTextTools}
       />
 
       {/* Main Content Area */}
       <div className="flex-1 flex overflow-hidden">
         {/* Left Sidebar */}
-        <Sidebar
-          sampleText={sampleText}
-          fontSize={fontSize}
-          textAlign={textAlign}
-          fontWeight={fontWeight}
-          showLabels={showLabels}
-          onTextChange={setSampleText}
-          onFontSizeChange={setFontSize}
-          onAlignChange={setTextAlign}
-          onWeightChange={setFontWeight}
-          onLabelsToggle={() => setShowLabels(!showLabels)}
-        />
+        {showTextTools && (
+          <Sidebar
+            sampleText={sampleText}
+            fontSize={fontSize}
+            textAlign={textAlign}
+            fontWeight={fontWeight}
+            showLabels={showLabels}
+            onTextChange={setSampleText}
+            onFontSizeChange={setFontSize}
+            onAlignChange={setTextAlign}
+            onWeightChange={setFontWeight}
+            onLabelsToggle={() => setShowLabels(!showLabels)}
+          />
+        )}
 
         {/* PDF Canvas */}
         <PDFCanvas
@@ -1457,7 +1511,14 @@ export default function PdfCoordinateViewer() {
       </div>
 
       {/* Bottom Status Bar */}
-      <StatusBar />
+      <StatusBar
+        pdfFileName={pdfFileName}
+        hasPdf={!!pdf}
+        hasUnsavedChanges={hasUnsavedChanges}
+        saveStatus={saveStatus}
+        autoSaveEnabled={isAutoSaveEnabled}
+        embedPdfInProject={embedPdfInProject}
+      />
     </div>
   );
 }

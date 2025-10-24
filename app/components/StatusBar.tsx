@@ -1,142 +1,212 @@
-// Status Bar Component - Bottom bar with keyboard shortcuts and tips
+// Status Bar Component - Bottom bar with keyboard shortcuts and save status context
 "use client";
 
-import React, { useState } from 'react';
+import React, { useMemo, useState } from "react";
 
-export const StatusBar: React.FC = () => {
-  const [showShortcuts, setShowShortcuts] = useState(false);
+type SaveState = "idle" | "saving" | "saved";
 
-  return (
-    <>
-      <div className="h-7 bg-gray-800 border-t border-gray-700 flex items-center justify-between px-4 text-xs">
-        <div className="flex items-center gap-4 text-gray-400">
-          <span className="flex items-center gap-1">
-            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-            </svg>
-            Hold Ctrl + Scroll to zoom
-          </span>
-          <span className="text-gray-600">|</span>
-          <span>Arrow keys to move selection</span>
-        </div>
+type StatusTone = "neutral" | "positive" | "warning" | "danger";
 
-        <button
-          onClick={() => setShowShortcuts(!showShortcuts)}
-          className="flex items-center gap-1 hover:text-gray-200 transition-colors"
-        >
-          <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
-          </svg>
-          Keyboard Shortcuts
-        </button>
-      </div>
+type Shortcut = {
+	keys: string;
+	description: string;
+};
 
-      {/* Shortcuts Modal */}
-      {showShortcuts && (
-        <div
-          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
-          onClick={() => setShowShortcuts(false)}
-        >
-          <div
-            className="bg-white rounded-xl p-6 max-w-2xl shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between mb-6">
-              <h3 className="text-xl font-semibold text-gray-900">Keyboard Shortcuts</h3>
-              <button
-                onClick={() => setShowShortcuts(false)}
-                className="p-2 rounded-lg hover:bg-gray-100"
-              >
-                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                </svg>
-              </button>
-            </div>
+interface StatusBarProps {
+	pdfFileName: string;
+	hasPdf: boolean;
+	hasUnsavedChanges: boolean;
+	saveStatus: SaveState;
+	autoSaveEnabled: boolean;
+	embedPdfInProject: boolean;
+}
 
-            <div className="grid grid-cols-2 gap-6">
-              <div>
-                <h4 className="font-semibold text-gray-700 mb-3 flex items-center gap-2">
-                  <svg className="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                  </svg>
-                  Editing
-                </h4>
-                <div className="space-y-2 text-sm">
-                  <div className="flex justify-between">
-                    <span className="text-gray-600">Copy selected</span>
-                    <kbd className="px-2 py-1 bg-gray-100 border border-gray-300 rounded text-xs font-mono">⌘/Ctrl + C</kbd>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-600">Paste</span>
-                    <kbd className="px-2 py-1 bg-gray-100 border border-gray-300 rounded text-xs font-mono">⌘/Ctrl + V</kbd>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-600">Undo</span>
-                    <kbd className="px-2 py-1 bg-gray-100 border border-gray-300 rounded text-xs font-mono">⌘/Ctrl + Z</kbd>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-600">Redo</span>
-                    <kbd className="px-2 py-1 bg-gray-100 border border-gray-300 rounded text-xs font-mono">⌘/Ctrl + ⇧ + Z</kbd>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-600">Delete selected</span>
-                    <kbd className="px-2 py-1 bg-gray-100 border border-gray-300 rounded text-xs font-mono">Delete</kbd>
-                  </div>
-                </div>
-              </div>
+const shortcuts: Shortcut[] = [
+	{ keys: "⌘ + O", description: "Open PDF" },
+	{ keys: "⌘ + L", description: "Load project" },
+	{ keys: "⌘ + S", description: "Save project" },
+	{ keys: "⌘ + ⇧ + S", description: "Save As" },
+	{ keys: "⌘ + ,", description: "Toggle text tools" },
+];
 
-              <div>
-                <h4 className="font-semibold text-gray-700 mb-3 flex items-center gap-2">
-                  <svg className="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
-                  </svg>
-                  Navigation
-                </h4>
-                <div className="space-y-2 text-sm">
-                  <div className="flex justify-between">
-                    <span className="text-gray-600">Move selection</span>
-                    <kbd className="px-2 py-1 bg-gray-100 border border-gray-300 rounded text-xs font-mono">Arrow Keys</kbd>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-600">Move 10mm</span>
-                    <kbd className="px-2 py-1 bg-gray-100 border border-gray-300 rounded text-xs font-mono">⇧ + Arrow</kbd>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-600">Deselect</span>
-                    <kbd className="px-2 py-1 bg-gray-100 border border-gray-300 rounded text-xs font-mono">Esc</kbd>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-gray-600">Zoom</span>
-                    <kbd className="px-2 py-1 bg-gray-100 border border-gray-300 rounded text-xs font-mono">Ctrl + Scroll</kbd>
-                  </div>
-                </div>
-              </div>
-            </div>
+const toneClasses: Record<StatusTone, string> = {
+	neutral: "border-white/10 bg-white/[0.03] text-slate-300",
+	positive: "border-emerald-400/30 bg-emerald-500/15 text-emerald-200",
+	warning: "border-amber-400/30 bg-amber-500/15 text-amber-200",
+	danger: "border-rose-400/30 bg-rose-500/15 text-rose-200",
+};
 
-            <div className="mt-6 pt-6 border-t border-gray-200">
-              <h4 className="font-semibold text-gray-700 mb-3">Tips</h4>
-              <ul className="text-sm text-gray-600 space-y-1.5">
-                <li className="flex items-start gap-2">
-                  <span className="text-blue-600">•</span>
-                  <span>Click on the PDF canvas to place text at specific coordinates</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <span className="text-blue-600">•</span>
-                  <span>Drag text labels on the PDF to reposition them</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <span className="text-blue-600">•</span>
-                  <span>Drag items in the properties panel to reorder them</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <span className="text-blue-600">•</span>
-                  <span>Use the position inputs for precise placement</span>
-                </li>
-              </ul>
-            </div>
-          </div>
-        </div>
-      )}
-    </>
-  );
+const StatusBadge: React.FC<{ tone: StatusTone; label: string; icon?: React.ReactNode }> = ({ tone, label, icon }) => (
+	<span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium tracking-wide ${toneClasses[tone]}`}>
+		{icon}
+		{label}
+	</span>
+);
+
+const SaveStateBadge: React.FC<{ status: SaveState; hasUnsavedChanges: boolean }> = ({ status, hasUnsavedChanges }) => {
+	if (status === "saving") {
+		return (
+			<StatusBadge
+				tone="warning"
+				label="Saving…"
+				icon={
+					<svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+						<path
+							d="M12 3v3m6 6h3m-3 0a6 6 0 11-6-6V3m0 18v-3m-6-6H3"
+							strokeWidth={1.8}
+							strokeLinecap="round"
+							strokeLinejoin="round"
+						/>
+					</svg>
+				}
+			/>
+		);
+	}
+
+	if (hasUnsavedChanges) {
+		return (
+			<StatusBadge
+				tone="warning"
+				label="Unsaved changes"
+				icon={
+					<svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+						<path
+							d="M12 9v4m0 3h.01M5.3 19h13.4a1 1 0 00.89-1.45L12.89 5.86a1 1 0 00-1.78 0L4.41 17.55A1 1 0 005.3 19z"
+							strokeWidth={1.8}
+							strokeLinecap="round"
+							strokeLinejoin="round"
+						/>
+					</svg>
+				}
+			/>
+		);
+	}
+
+	return (
+		<StatusBadge
+			tone={status === "saved" ? "positive" : "neutral"}
+			label={status === "saved" ? "All changes saved" : "Ready"}
+			icon={
+				<svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+					<path d="M5 13l4 4L19 7" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
+				</svg>
+			}
+		/>
+	);
+};
+
+const DocumentBadge: React.FC<{ hasPdf: boolean; pdfFileName: string }> = ({ hasPdf, pdfFileName }) => {
+	if (!hasPdf) {
+		return (
+			<StatusBadge
+				tone="neutral"
+				label="No PDF loaded"
+				icon={
+					<svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+						<path d="M12 6v6l4 2" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
+					</svg>
+				}
+			/>
+		);
+	}
+
+	return (
+		<StatusBadge
+			tone="neutral"
+			label={pdfFileName}
+			icon={
+				<svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+					<path d="M7 3h7l6 6v12H7a1 1 0 01-1-1V4a1 1 0 011-1z" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
+				</svg>
+			}
+		/>
+	);
+};
+
+const SummaryLine: React.FC<{ embedPdfInProject: boolean; autoSaveEnabled: boolean }> = ({ embedPdfInProject, autoSaveEnabled }) => {
+	const items = [
+		embedPdfInProject ? "PDF embedded" : "PDF referenced",
+		autoSaveEnabled ? "Auto save on" : "Auto save off",
+	];
+
+	return <span className="text-xs text-slate-400">{items.join(" • ")}</span>;
+};
+
+export const StatusBar: React.FC<StatusBarProps> = ({
+	pdfFileName,
+	hasPdf,
+	hasUnsavedChanges,
+	saveStatus,
+	autoSaveEnabled,
+	embedPdfInProject,
+}) => {
+	const [showShortcuts, setShowShortcuts] = useState(false);
+
+	const displayName = useMemo(() => {
+		if (!hasPdf || !pdfFileName) {
+			return "Untitled";
+		}
+		if (pdfFileName.length <= 32) {
+			return pdfFileName;
+		}
+		const start = pdfFileName.slice(0, 20);
+		const end = pdfFileName.slice(-9);
+		return `${start}…${end}`;
+	}, [hasPdf, pdfFileName]);
+
+	return (
+		<footer className="relative border-t border-white/10 bg-[#05070c] px-6 py-3 backdrop-blur">
+			<div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
+				<div className="flex items-center gap-3 min-w-0">
+					<div className="flex items-center gap-2 min-w-0">
+						<div className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-blue-200">
+							<svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+								<path d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
+								<path d="M19.4 15A4 4 0 0115 19.4M4.6 15A4 4 0 019 19.4M12 5v.01" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
+							</svg>
+						</div>
+						<div className="flex flex-col min-w-0">
+							<span className="text-[11px] uppercase tracking-[0.3em] text-slate-500">Workspace</span>
+							<span className="truncate text-slate-200">{displayName}</span>
+						</div>
+					</div>
+					<SummaryLine embedPdfInProject={embedPdfInProject} autoSaveEnabled={autoSaveEnabled} />
+				</div>
+
+				<div className="flex flex-wrap items-center gap-2">
+					<DocumentBadge hasPdf={hasPdf} pdfFileName={displayName} />
+					<SaveStateBadge status={saveStatus} hasUnsavedChanges={hasUnsavedChanges} />
+					<button
+						type="button"
+						onClick={() => setShowShortcuts((prev) => !prev)}
+						className="inline-flex h-8 items-center gap-1 rounded-full border border-white/10 bg-white/5 px-3 text-[11px] font-medium text-slate-300 hover:border-blue-400/40 hover:text-blue-100"
+					>
+						<svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+							<path d="M12 6v6m0 6h.01" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
+						</svg>
+						Shortcuts
+					</button>
+				</div>
+			</div>
+
+			{showShortcuts && (
+				<div className="absolute bottom-12 right-6 w-64 rounded-2xl border border-white/10 bg-[#090d15] p-4 shadow-[0_18px_40px_rgba(0,0,0,0.45)]">
+					<div className="mb-3 flex items-center justify-between text-[11px] uppercase tracking-[0.24em] text-slate-500">
+						<span>Keyboard</span>
+						<button type="button" onClick={() => setShowShortcuts(false)} className="text-slate-500 hover:text-slate-200">
+							✕
+						</button>
+					</div>
+					<ul className="flex flex-col gap-2 text-xs text-slate-300">
+						{shortcuts.map((item) => (
+							<li key={item.keys} className="flex items-center justify-between gap-2">
+								<span className="text-slate-400">{item.description}</span>
+								<span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 font-medium text-slate-100">{item.keys}</span>
+							</li>
+						))}
+					</ul>
+				</div>
+			)}
+		</footer>
+	);
 };
