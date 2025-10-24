@@ -37,12 +37,55 @@ interface Coords {
 const clamp = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, v));
 
 const STORAGE_KEY = 'pdf-coordinate-viewer-points';
+const PDF_CACHE_KEY = 'pdf-coordinate-viewer-pdf-cache';
+
+interface PDFCache {
+  pdfData: string; // base64 encoded PDF
+  fileName: string;
+  pageNumber: number;
+  scale: number;
+}
+
+interface SavedProject {
+  pdfData?: string | number[];
+  pdfIncluded?: boolean;
+  fileName: string;
+  pageNumber?: number;
+  scale?: number;
+  points?: Point[];
+}
+
+const CHUNK_SIZE = 0x8000; // Prevent exceeding call stack when converting large PDFs
+
+const bytesToBase64 = (bytes: Uint8Array): string => {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    binary += String.fromCharCode.apply(
+      null,
+      Array.from(bytes.subarray(i, i + CHUNK_SIZE))
+    );
+  }
+  return btoa(binary);
+};
+
+const base64ToBytes = (base64: string): Uint8Array => {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+};
 
 export default function PdfCoordinateViewer() {
   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState<number>(0);
   const [pageNumber, setPageNumber] = useState<number>(1);
   const [scale, setScale] = useState<number>(1);
+  const [pdfFileName, setPdfFileName] = useState<string>('');
+  const [pdfData, setPdfData] = useState<Uint8Array | null>(null);
+  const [showSaveDialog, setShowSaveDialog] = useState<boolean>(false);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
   const [coords, setCoords] = useState<Coords>({ xCss: 0, yCss: 0, xMm: 0, yMm: 0 });
   const [hovering, setHovering] = useState<boolean>(false);
   const [points, setPoints] = useState<Point[]>([]); // {id, page, xPt, yPt, xMm, yMm, text}
@@ -62,21 +105,47 @@ export default function PdfCoordinateViewer() {
   const [history, setHistory] = useState<Point[][]>([]); // History for undo
   const [historyIndex, setHistoryIndex] = useState<number>(-1); // Current position in history
   const [clipboard, setClipboard] = useState<Point | null>(null); // Clipboard for copy/paste
+  const [includePdfInJson, setIncludePdfInJson] = useState<boolean>(true); // Toggle embedding PDF data
+  const [pendingJsonData, setPendingJsonData] = useState<SavedProject | null>(null); // Store JSON waiting for external PDF
+  const [isAwaitingPdfLink, setIsAwaitingPdfLink] = useState<boolean>(false); // Prompt user to supply external PDF
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const pdfImageRef = useRef<ImageData | null>(null); // Store PDF image data
+  const externalPdfInputRef = useRef<HTMLInputElement>(null);
 
-  // Load points from localStorage on mount (client-side only)
+  // Load points and PDF from localStorage on mount (client-side only)
   useEffect(() => {
     if (typeof window !== 'undefined' && !isLoaded) {
-      try {
-        const saved = localStorage.getItem(STORAGE_KEY);
-        if (saved) {
-          setPoints(JSON.parse(saved));
+      const loadCachedData = async () => {
+        try {
+          // Load points
+          const saved = localStorage.getItem(STORAGE_KEY);
+          if (saved) {
+            setPoints(JSON.parse(saved));
+          }
+          
+          // Load cached PDF
+          const cachedPDF = localStorage.getItem(PDF_CACHE_KEY);
+          if (cachedPDF) {
+            try {
+              const cache: PDFCache = JSON.parse(cachedPDF);
+              const bytes = base64ToBytes(cache.pdfData);
+              const arrayBuffer = bytes.buffer;
+              
+              // Load the PDF
+              await loadPDFFromArrayBuffer(arrayBuffer, cache.fileName, cache.pageNumber, cache.scale);
+            } catch (pdfError) {
+              console.error('Failed to load cached PDF, clearing cache:', pdfError);
+              // Clear corrupted cache
+              localStorage.removeItem(PDF_CACHE_KEY);
+            }
+          }
+        } catch (error) {
+          console.error('Failed to load from localStorage:', error);
         }
-      } catch (error) {
-        console.error('Failed to load points from localStorage:', error);
-      }
+      };
+      
+      loadCachedData();
       setIsLoaded(true);
     }
   }, [isLoaded]);
@@ -86,16 +155,73 @@ export default function PdfCoordinateViewer() {
     if (typeof window !== 'undefined' && isLoaded) {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(points));
+        if (pdf && pdfData) {
+          setHasUnsavedChanges(true);
+        }
       } catch (error) {
         console.error('Failed to save points to localStorage:', error);
       }
     }
-  }, [points, isLoaded]);
+  }, [points, isLoaded, pdf, pdfData]);
+
+  // Save PDF cache whenever PDF state changes
+  useEffect(() => {
+    if (typeof window !== 'undefined' && isLoaded && pdf && pdfData) {
+      try {
+        const cache: PDFCache = {
+          pdfData: bytesToBase64(pdfData),
+          fileName: pdfFileName,
+          pageNumber: pageNumber,
+          scale: scale
+        };
+        
+        localStorage.setItem(PDF_CACHE_KEY, JSON.stringify(cache));
+      } catch (error) {
+        console.error('Failed to cache PDF:', error);
+      }
+    }
+  }, [pdf, pdfData, pdfFileName, pageNumber, scale, isLoaded]);
 
   useEffect(() => {
     // Configure worker for Next.js environment using legacy build
     pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
   }, []);
+
+  // Helper function to load PDF from ArrayBuffer
+  const loadPDFFromArrayBuffer = async (arrayBuffer: ArrayBufferLike, fileName: string, restorePageNumber?: number, restoreScale?: number) => {
+    try {
+      // Keep untouched copies for later serialization because pdf.js may transfer the buffer we provide
+      const sourceBytes = new Uint8Array(arrayBuffer);
+      const pdfBytes = new Uint8Array(sourceBytes); // clone to detached-safe buffer
+      const pdfBytesForViewer = pdfBytes.slice();
+      
+      const loadingTask = pdfjsLib.getDocument({ data: pdfBytesForViewer });
+      const _pdf = await loadingTask.promise;
+      setPdf(_pdf);
+      setNumPages(_pdf.numPages);
+      setPdfFileName(fileName);
+      setPdfData(pdfBytes);
+      
+      if (restorePageNumber && restorePageNumber <= _pdf.numPages) {
+        setPageNumber(restorePageNumber);
+      } else {
+        setPageNumber(1);
+      }
+      
+      if (restoreScale) {
+        setScale(restoreScale);
+      }
+      
+      setHasUnsavedChanges(false);
+    } catch (error) {
+      console.error('Failed to load PDF:', error);
+      // Clear the corrupted cache if loading fails
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem(PDF_CACHE_KEY);
+      }
+      throw error; // Re-throw to be caught by caller
+    }
+  };
 
   useEffect(() => {
     const render = async () => {
@@ -433,13 +559,19 @@ export default function PdfCoordinateViewer() {
   const onUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const arr = await file.arrayBuffer();
-    const loadingTask = pdfjsLib.getDocument({ data: arr });
-    const _pdf = await loadingTask.promise;
-    setPdf(_pdf);
-    setNumPages(_pdf.numPages);
-    setPageNumber(1);
-    setPoints([]); // reset saved points on new file
+    
+    try {
+      const arr = await file.arrayBuffer();
+      // Clone before passing to prevent detachment issues
+      await loadPDFFromArrayBuffer(arr, file.name);
+      setPoints([]); // reset saved points on new file
+      setHistory([]);
+      setHistoryIndex(-1);
+      setSelectedPoint(null);
+    } catch (error) {
+      console.error('Failed to upload PDF:', error);
+      alert('Failed to load PDF file. Please make sure it is a valid PDF.');
+    }
   };
 
   // CSS pixel → mm using current viewport scale
@@ -663,6 +795,135 @@ export default function PdfCoordinateViewer() {
       }
     }
   };
+
+  const clearPDFCache = () => {
+    setPdf(null);
+    setNumPages(0);
+    setPageNumber(1);
+    setPdfFileName('');
+    setPdfData(null);
+    setHasUnsavedChanges(false);
+    resetPoints();
+    setPendingJsonData(null);
+    setIsAwaitingPdfLink(false);
+    setIncludePdfInJson(true);
+    if (externalPdfInputRef.current) {
+      externalPdfInputRef.current.value = '';
+    }
+    
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem(PDF_CACHE_KEY);
+      } catch (error) {
+        console.error('Failed to clear PDF cache:', error);
+      }
+    }
+  };
+
+  const saveToJSON = () => {
+    if (!pdf || !pdfData) return;
+    
+    try {
+      if (includePdfInJson && pdfData.length === 0) {
+        alert('Cannot embed PDF because the PDF data is empty. Please reload the PDF before saving.');
+        return;
+      }
+
+      let embeddedPdfBase64: string | undefined;
+      if (includePdfInJson) {
+        embeddedPdfBase64 = bytesToBase64(pdfData);
+        if (!embeddedPdfBase64) {
+          alert('Failed to encode PDF data for JSON export.');
+          return;
+        }
+      }
+
+      const data = {
+        pdfIncluded: includePdfInJson,
+        pdfData: embeddedPdfBase64,
+        fileName: pdfFileName,
+        pageNumber: pageNumber,
+        scale: scale,
+        points: points
+      };
+      
+      const json = JSON.stringify(data, null, 2);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const baseName = pdfFileName.replace(/\.pdf$/i, '') || 'document';
+      a.download = `${baseName}_coordinates.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setHasUnsavedChanges(false);
+    } catch (error) {
+      console.error('Failed to save JSON:', error);
+      alert('Failed to save JSON. The PDF data may be corrupted.');
+    }
+  };
+
+  const loadFromJSON = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    
+    try {
+      const text = await file.text();
+      const data: SavedProject = JSON.parse(text);
+      
+      const hasArrayPdf = Array.isArray(data.pdfData) && data.pdfData.length > 0;
+      const stringPdf = typeof data.pdfData === 'string' ? data.pdfData.trim() : '';
+      const hasStringPdf = stringPdf.length > 0;
+      const inferredInclude = Boolean(data.pdfIncluded ?? (hasArrayPdf || hasStringPdf));
+      setIncludePdfInJson(inferredInclude);
+
+      let pdfBytes: Uint8Array | null = null;
+      if (hasArrayPdf) {
+        pdfBytes = new Uint8Array(data.pdfData as number[]);
+      } else if (hasStringPdf) {
+        const decoded = base64ToBytes(stringPdf);
+        pdfBytes = decoded.length > 0 ? decoded : null;
+      }
+
+      if (!pdfBytes || pdfBytes.length === 0) {
+        const fallbackName = data.fileName || 'document.pdf';
+        setPendingJsonData({
+          ...data,
+          pdfData: undefined,
+          fileName: fallbackName,
+        });
+        setIsAwaitingPdfLink(true);
+        alert('JSON นี้ไม่มีไฟล์ PDF อยู่ภายใน กรุณาเลือกไฟล์ PDF ที่ต้องการจับคู่');
+        setTimeout(() => externalPdfInputRef.current?.click(), 0);
+        e.target.value = '';
+        return;
+      }
+      
+      const targetFileName = data.fileName || 'document.pdf';
+      await loadPDFFromArrayBuffer(pdfBytes.buffer, targetFileName, data.pageNumber, data.scale);
+      
+      // Restore points
+      setPoints(data.points || []);
+      setHistory([]);
+      setHistoryIndex(-1);
+      setSelectedPoint(null);
+      setHasUnsavedChanges(false);
+      setPendingJsonData(null);
+      setIsAwaitingPdfLink(false);
+    } catch (error) {
+      console.error('Failed to load JSON:', error);
+      alert('Failed to load JSON file. The file may be corrupted or invalid.');
+    }
+    e.target.value = '';
+  };
+
+  const handleClosePDF = () => {
+    if (hasUnsavedChanges) {
+      setShowSaveDialog(true);
+    } else {
+      clearPDFCache();
+    }
+  };
   const removePoint = (id: string) => {
     const newPoints = points.filter((p) => p.id !== id);
     setPoints(newPoints);
@@ -769,15 +1030,176 @@ export default function PdfCoordinateViewer() {
     setPoints((prev) => prev.map((p) => (p.id === id ? { ...p, xPt, yPt, xMm, yMm } : p)));
   };
 
+  const handleChooseExternalPdf = () => {
+    externalPdfInputRef.current?.click();
+  };
+
+  const handleExternalPdfUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) {
+      e.target.value = '';
+      return;
+    }
+
+    if (!pendingJsonData) {
+      e.target.value = '';
+      return;
+    }
+
+    try {
+      const arr = await file.arrayBuffer();
+      const targetFileName = pendingJsonData.fileName || file.name;
+      await loadPDFFromArrayBuffer(arr, targetFileName, pendingJsonData.pageNumber, pendingJsonData.scale);
+      setPoints(pendingJsonData.points || []);
+      setHistory([]);
+      setHistoryIndex(-1);
+      setSelectedPoint(null);
+      setHasUnsavedChanges(false);
+    } catch (error) {
+      console.error('Failed to load external PDF:', error);
+      alert('ไม่สามารถเปิดไฟล์ PDF นี้ได้ กรุณาลองใหม่อีกครั้ง');
+      e.target.value = '';
+      return;
+    }
+
+    setPendingJsonData(null);
+    setIsAwaitingPdfLink(false);
+    e.target.value = '';
+  };
+
+  const cancelPendingJsonLoad = () => {
+    setPendingJsonData(null);
+    setIsAwaitingPdfLink(false);
+    if (externalPdfInputRef.current) {
+      externalPdfInputRef.current.value = '';
+    }
+  };
+
   return (
     <div className="w-full min-h-screen bg-slate-50 p-4">
+      {/* Save Dialog */}
+      {showSaveDialog && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+          <div className="bg-white rounded-2xl p-6 max-w-md shadow-2xl">
+            <h3 className="text-lg font-semibold mb-4">Save Changes?</h3>
+            <p className="text-sm text-slate-600 mb-6">
+              คุณมีการเปลี่ยนแปลงที่ยังไม่ได้บันทึก ต้องการบันทึกเป็นไฟล์ JSON ก่อนปิดหรือไม่?
+            </p>
+            <div className="flex gap-3 justify-end">
+              <button
+                className="px-4 py-2 rounded-lg border text-slate-700 hover:bg-gray-50"
+                onClick={() => {
+                  setShowSaveDialog(false);
+                  clearPDFCache();
+                }}
+              >
+                ไม่บันทึก
+              </button>
+              <button
+                className="px-4 py-2 rounded-lg border text-slate-700 hover:bg-gray-50"
+                onClick={() => setShowSaveDialog(false)}
+              >
+                ยกเลิก
+              </button>
+              <button
+                className="px-4 py-2 rounded-lg bg-blue-500 text-white hover:bg-blue-600"
+                onClick={() => {
+                  saveToJSON();
+                  setShowSaveDialog(false);
+                  clearPDFCache();
+                }}
+              >
+                บันทึก
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <input
+        ref={externalPdfInputRef}
+        type="file"
+        accept="application/pdf"
+        className="hidden"
+        onChange={handleExternalPdfUpload}
+      />
+
       <div className="mx-auto max-w-7xl">
+        {isAwaitingPdfLink && pendingJsonData && (
+          <div className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800">
+            <span>
+              JSON ที่เปิดไม่มีไฟล์ PDF กรุณาเลือกไฟล์ PDF ที่ตรงกับ "{pendingJsonData.fileName || 'unknown.pdf'}"
+            </span>
+            <button
+              className="rounded-lg bg-blue-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-600"
+              onClick={handleChooseExternalPdf}
+            >
+              เลือกไฟล์ PDF
+            </button>
+            <button
+              className="rounded-lg border px-3 py-1.5 text-xs font-semibold text-blue-600 hover:bg-blue-100"
+              onClick={cancelPendingJsonLoad}
+            >
+              ยกเลิก
+            </button>
+          </div>
+        )}
         {/* Top controls */}
         <div className="mb-4 flex flex-wrap items-center gap-3">
           <label className="inline-flex items-center gap-2 rounded-2xl border bg-white px-4 py-2 shadow-sm hover:bg-gray-50 cursor-pointer">
             <span className="text-sm font-semibold text-slate-800">Upload PDF</span>
             <input type="file" accept="application/pdf" onChange={onUpload} className="hidden" />
           </label>
+
+          <label className="inline-flex items-center gap-2 rounded-2xl border bg-white px-4 py-2 shadow-sm hover:bg-gray-50 cursor-pointer">
+            <span className="text-sm font-semibold text-slate-800">Load JSON</span>
+            <input type="file" accept="application/json" onChange={loadFromJSON} className="hidden" />
+          </label>
+
+          {pdf && (
+            <>
+              <button
+                className="inline-flex items-center gap-2 rounded-2xl border bg-white px-4 py-2 shadow-sm hover:bg-gray-50 text-sm font-semibold text-slate-800"
+                onClick={saveToJSON}
+              >
+                Save JSON
+              </button>
+
+              <div className="flex items-center gap-2 rounded-2xl border bg-white px-3 py-2 shadow-sm">
+                <span className="text-xs font-semibold text-slate-600">Embed PDF</span>
+                <button
+                  className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+                    includePdfInJson ? 'bg-blue-500 text-white' : 'bg-gray-100 text-slate-600'
+                  }`}
+                  onClick={() => setIncludePdfInJson((prev) => !prev)}
+                  title={includePdfInJson ? 'ไฟล์ JSON จะบันทึกไฟล์ PDF ไว้ข้างใน' : 'ไฟล์ JSON จะไม่บันทึกไฟล์ PDF'}
+                >
+                  {includePdfInJson ? 'Yes' : 'No'}
+                </button>
+              </div>
+
+              <button
+                className="inline-flex items-center gap-2 rounded-2xl border bg-white px-4 py-2 shadow-sm hover:bg-gray-50 text-sm font-semibold text-slate-800"
+                onClick={clearPDFCache}
+              >
+                Clear Cache
+              </button>
+
+              <button
+                className="inline-flex items-center gap-2 rounded-2xl border bg-red-50 px-4 py-2 shadow-sm hover:bg-red-100 text-sm font-semibold text-red-700"
+                onClick={handleClosePDF}
+              >
+                Close PDF
+              </button>
+
+              {pdfFileName && (
+                <div className="inline-flex items-center gap-2 rounded-2xl border bg-blue-50 px-4 py-2 shadow-sm">
+                  <span className="text-sm font-semibold text-blue-800">📄 {pdfFileName}</span>
+                  {hasUnsavedChanges && <span className="text-xs text-orange-600">●</span>}
+                </div>
+              )}
+            </>
+          )}
 
           <div className="flex items-center gap-2 rounded-2xl border bg-white px-3 py-2 shadow-sm">
             <span className="text-sm font-medium text-slate-700">Font Size</span>
@@ -1184,7 +1606,8 @@ export default function PdfCoordinateViewer() {
 
         <div className="mt-3 space-y-2">
           <p className="text-xs text-slate-500">
-            Hint: Hold <kbd className="rounded border px-1">Ctrl</kbd> + scroll to zoom. Coordinates start from the top-left of the page. ข้อความที่บันทึกไว้จะสเกลตามหน้าปัจจุบันอัตโนมัติ. ลากไอคอน ⋮⋮ เพื่อเปลี่ยนลำดับรายการ.
+            Hint: Hold <kbd className="rounded border px-1">Ctrl</kbd> + scroll to zoom. Coordinates start from the top-left of the page. ข้อความที่บันทึกไว้จะสเกลตามหน้าปัจจุบันอัตโนมัติ. ลากไอคอน ⋮⋮ เพื่อเปลี่ยนลำดับรายการ. 
+            PDF และตำแหน่งจะถูกเก็บอัตโนมัติใน cache และจะกลับมาเมื่อ refresh หน้า กด "Clear Cache" เพื่อลบ cache หรือ "Save JSON" เพื่อบันทึกเป็นไฟล์
           </p>
           <div className="text-xs text-slate-600 bg-slate-100 rounded-lg p-3">
             <div className="font-semibold mb-2">Keyboard Shortcuts:</div>
