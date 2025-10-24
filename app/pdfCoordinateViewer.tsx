@@ -24,6 +24,7 @@ interface Point {
   fontSize: number; // Font size in points
   textAlign: 'left' | 'center' | 'right'; // Text alignment
   fontWeight: 'normal' | 'bold'; // Font weight
+  label?: string; // Custom label name (optional, defaults to order number)
 }
 
 interface Coords {
@@ -34,6 +35,8 @@ interface Coords {
 }
 
 const clamp = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, v));
+
+const STORAGE_KEY = 'pdf-coordinate-viewer-points';
 
 export default function PdfCoordinateViewer() {
   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
@@ -51,9 +54,43 @@ export default function PdfCoordinateViewer() {
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [draggedItem, setDraggedItem] = useState<string | null>(null); // ID of list item being dragged
   const [dragOverItem, setDragOverItem] = useState<string | null>(null); // ID of item being dragged over
+  const [isLoaded, setIsLoaded] = useState<boolean>(false); // Track if localStorage has been loaded
+  const [editingPositions, setEditingPositions] = useState<{ [key: string]: { x: string; y: string } }>({}); // Track editing state for position inputs
+  const [showLabels, setShowLabels] = useState<boolean>(true); // Toggle to show/hide order number labels
+  const [hoveredLabel, setHoveredLabel] = useState<string | null>(null); // Track which label is being hovered
+  const [selectedPoint, setSelectedPoint] = useState<string | null>(null); // Track selected point for keyboard operations
+  const [history, setHistory] = useState<Point[][]>([]); // History for undo
+  const [historyIndex, setHistoryIndex] = useState<number>(-1); // Current position in history
+  const [clipboard, setClipboard] = useState<Point | null>(null); // Clipboard for copy/paste
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const pdfImageRef = useRef<ImageData | null>(null); // Store PDF image data
+
+  // Load points from localStorage on mount (client-side only)
+  useEffect(() => {
+    if (typeof window !== 'undefined' && !isLoaded) {
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) {
+          setPoints(JSON.parse(saved));
+        }
+      } catch (error) {
+        console.error('Failed to load points from localStorage:', error);
+      }
+      setIsLoaded(true);
+    }
+  }, [isLoaded]);
+
+  // Save points to localStorage whenever they change (but only after initial load)
+  useEffect(() => {
+    if (typeof window !== 'undefined' && isLoaded) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(points));
+      } catch (error) {
+        console.error('Failed to save points to localStorage:', error);
+      }
+    }
+  }, [points, isLoaded]);
 
   useEffect(() => {
     // Configure worker for Next.js environment using legacy build
@@ -92,7 +129,7 @@ export default function PdfCoordinateViewer() {
   }, [pdf, pageNumber, scale]); // Remove points from dependencies to prevent re-rendering PDF
 
   // Optimized function to render text overlays only
-  const renderTextOverlays = () => {
+  const renderTextOverlays = React.useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas || !pdfImageRef.current) return;
 
@@ -109,21 +146,53 @@ export default function PdfCoordinateViewer() {
     // Render text overlays
     const currentPagePoints = points.filter((p) => p.page === pageNumber);
     
-    currentPagePoints.forEach((point) => {
+    currentPagePoints.forEach((point, index) => {
       const xCanvas = point.xPt * scale;
       const yCanvas = point.yPt * scale;
+      
+      // Find the global index (order number) of this point
+      const globalIndex = points.findIndex(p => p.id === point.id);
+      const orderNumber = globalIndex + 1;
+      
+      // Draw selection highlight
+      if (selectedPoint === point.id) {
+        ctx.save();
+        ctx.strokeStyle = '#3b82f6';
+        ctx.lineWidth = 3;
+        ctx.setLineDash([5, 5]);
+        
+        const fontStyle = point.fontWeight === 'bold' ? 'bold' : 'normal';
+        ctx.font = `${fontStyle} ${point.fontSize * scale}px "Angsana New", Arial, sans-serif`;
+        ctx.textAlign = point.textAlign;
+        const metrics = ctx.measureText(point.text || '(text)');
+        const textWidth = metrics.width;
+        const textHeight = point.fontSize * scale;
+        
+        let rectX = xCanvas;
+        if (point.textAlign === 'center') {
+          rectX = xCanvas - textWidth / 2;
+        } else if (point.textAlign === 'right') {
+          rectX = xCanvas - textWidth;
+        }
+        
+        ctx.strokeRect(rectX - 5, yCanvas - textHeight - 5, textWidth + 10, textHeight + 10);
+        ctx.restore();
+      }
       
       // Set text style
       ctx.save();
       const fontStyle = point.fontWeight === 'bold' ? 'bold' : 'normal';
-      ctx.font = `${fontStyle} ${point.fontSize * scale}px Arial, sans-serif`;
+      ctx.font = `${fontStyle} ${point.fontSize * scale}px "Angsana New", Arial, sans-serif`;
       
       // Set text alignment
       ctx.textAlign = point.textAlign;
       
-      // Different colors for dragging vs normal state
+      // Different colors for dragging vs selected vs normal state
       if (dragging === point.id) {
         ctx.fillStyle = '#3b82f6'; // Blue when being dragged
+        ctx.strokeStyle = '#ffffff'; 
+      } else if (selectedPoint === point.id) {
+        ctx.fillStyle = '#3b82f6'; // Blue when selected
         ctx.strokeStyle = '#ffffff'; 
       } else {
         ctx.fillStyle = '#1f2937'; // Dark gray normal color
@@ -146,9 +215,83 @@ export default function PdfCoordinateViewer() {
       ctx.strokeText(point.text || '(text)', actualX, yCanvas);
       ctx.fillText(point.text || '(text)', actualX, yCanvas);
       
+      // Draw order number label above the text (only if showLabels is true)
+      if (showLabels) {
+        ctx.save();
+        ctx.font = `bold ${Math.max(10, point.fontSize * scale * 0.6)}px Arial, sans-serif`;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#ef4444'; // Red background for label
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        
+        const labelText = `#${orderNumber}`;
+        const labelY = yCanvas - point.fontSize * scale - 2;
+        
+        // Draw label with background
+        const labelMetrics = ctx.measureText(labelText);
+        const labelWidth = labelMetrics.width;
+        const labelHeight = Math.max(10, point.fontSize * scale * 0.6);
+        const padding = 3;
+        
+        // Draw background rectangle for label
+        ctx.fillStyle = '#ef4444';
+        ctx.fillRect(
+          actualX - padding, 
+          labelY - labelHeight - padding, 
+          labelWidth + padding * 2, 
+          labelHeight + padding * 2
+        );
+        
+        // Draw label text
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(labelText, actualX, labelY);
+        
+        // Show tooltip with coordinates when hovering over this label
+        if (hoveredLabel === point.id) {
+          ctx.save();
+          ctx.font = `12px Arial, sans-serif`;
+          ctx.textAlign = 'left';
+          
+          const tooltipText = `X: ${point.xMm.toFixed(2)}mm, Y: ${point.yMm.toFixed(2)}mm`;
+          const tooltipMetrics = ctx.measureText(tooltipText);
+          const tooltipWidth = tooltipMetrics.width;
+          const tooltipHeight = 14;
+          const tooltipPadding = 6;
+          const tooltipX = actualX + labelWidth + padding * 2 + 5;
+          const tooltipY = labelY - labelHeight - padding;
+          
+          // Draw tooltip background
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.9)';
+          ctx.fillRect(
+            tooltipX - tooltipPadding,
+            tooltipY - tooltipHeight - tooltipPadding,
+            tooltipWidth + tooltipPadding * 2,
+            tooltipHeight + tooltipPadding * 2
+          );
+          
+          // Draw tooltip border
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(
+            tooltipX - tooltipPadding,
+            tooltipY - tooltipHeight - tooltipPadding,
+            tooltipWidth + tooltipPadding * 2,
+            tooltipHeight + tooltipPadding * 2
+          );
+          
+          // Draw tooltip text
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText(tooltipText, tooltipX, tooltipY - 2);
+          
+          ctx.restore();
+        }
+        
+        ctx.restore();
+      }
+      
       ctx.restore();
     });
-  };
+  }, [points, pageNumber, scale, dragging, showLabels, hoveredLabel, selectedPoint]);
 
   // Effect to handle text re-rendering without PDF re-rendering
   useEffect(() => {
@@ -164,7 +307,128 @@ export default function PdfCoordinateViewer() {
       // When not dragging, render immediately
       renderTextOverlays();
     }
-  }, [points, dragging, pageNumber, scale]); // This effect only handles text rendering
+  }, [pdf, dragging, renderTextOverlays]); // This effect only handles text rendering
+
+  // Save to history when points change
+  const saveToHistory = React.useCallback((newPoints: Point[]) => {
+    setHistory(prev => {
+      const newHistory = prev.slice(0, historyIndex + 1);
+      newHistory.push(JSON.parse(JSON.stringify(newPoints)));
+      return newHistory.slice(-50); // Keep last 50 states
+    });
+    setHistoryIndex(prev => Math.min(prev + 1, 49));
+  }, [historyIndex]);
+
+  // Keyboard shortcuts handler
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Check if user is typing in an input field
+      const target = e.target as HTMLElement;
+      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+        return;
+      }
+
+      const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
+      const ctrlKey = isMac ? e.metaKey : e.ctrlKey;
+
+      // Copy (Cmd/Ctrl + C)
+      if (ctrlKey && e.key === 'c' && selectedPoint) {
+        e.preventDefault();
+        const point = points.find(p => p.id === selectedPoint);
+        if (point) {
+          setClipboard(JSON.parse(JSON.stringify(point)));
+          console.log('Copied point:', point);
+        }
+      }
+
+      // Paste (Cmd/Ctrl + V)
+      if (ctrlKey && e.key === 'v' && clipboard) {
+        e.preventDefault();
+        const newPoint = {
+          ...clipboard,
+          id: crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`,
+          xMm: clipboard.xMm + 5, // Offset slightly
+          yMm: clipboard.yMm + 5,
+          xPt: (clipboard.xMm + 5) / PT_TO_MM,
+          yPt: (clipboard.yMm + 5) / PT_TO_MM,
+        };
+        const newPoints = [...points, newPoint];
+        setPoints(newPoints);
+        saveToHistory(newPoints);
+        setSelectedPoint(newPoint.id);
+      }
+
+      // Undo (Cmd/Ctrl + Z)
+      if (ctrlKey && e.key === 'z' && !e.shiftKey && historyIndex > 0) {
+        e.preventDefault();
+        setHistoryIndex(prev => prev - 1);
+        setPoints(history[historyIndex - 1]);
+      }
+
+      // Redo (Cmd/Ctrl + Shift + Z or Cmd/Ctrl + Y)
+      if ((ctrlKey && e.shiftKey && e.key === 'z') || (ctrlKey && e.key === 'y')) {
+        if (historyIndex < history.length - 1) {
+          e.preventDefault();
+          setHistoryIndex(prev => prev + 1);
+          setPoints(history[historyIndex + 1]);
+        }
+      }
+
+      // Arrow keys to move selected point
+      if (selectedPoint && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+        e.preventDefault();
+        const point = points.find(p => p.id === selectedPoint);
+        if (!point) return;
+
+        const step = e.shiftKey ? 10 : 1; // Hold Shift for larger steps
+        let newXMm = point.xMm;
+        let newYMm = point.yMm;
+
+        switch (e.key) {
+          case 'ArrowLeft':
+            newXMm -= step;
+            break;
+          case 'ArrowRight':
+            newXMm += step;
+            break;
+          case 'ArrowUp':
+            newYMm -= step;
+            break;
+          case 'ArrowDown':
+            newYMm += step;
+            break;
+        }
+
+        const newXPt = newXMm / PT_TO_MM;
+        const newYPt = newYMm / PT_TO_MM;
+
+        const newPoints = points.map(p =>
+          p.id === selectedPoint
+            ? { ...p, xPt: newXPt, yPt: newYPt, xMm: newXMm, yMm: newYMm }
+            : p
+        );
+        setPoints(newPoints);
+        saveToHistory(newPoints);
+      }
+
+      // Delete selected point (Delete or Backspace)
+      if (selectedPoint && (e.key === 'Delete' || e.key === 'Backspace')) {
+        e.preventDefault();
+        const newPoints = points.filter(p => p.id !== selectedPoint);
+        setPoints(newPoints);
+        saveToHistory(newPoints);
+        setSelectedPoint(null);
+      }
+
+      // Escape to deselect
+      if (e.key === 'Escape') {
+        setSelectedPoint(null);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedPoint, points, clipboard, history, historyIndex, saveToHistory]);
 
   const onUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -200,7 +464,7 @@ export default function PdfCoordinateViewer() {
       if (!ctx) continue;
       
       const fontStyle = point.fontWeight === 'bold' ? 'bold' : 'normal';
-      ctx.font = `${fontStyle} ${point.fontSize * scale}px Arial, sans-serif`;
+      ctx.font = `${fontStyle} ${point.fontSize * scale}px "Angsana New", Arial, sans-serif`;
       ctx.textAlign = point.textAlign;
       
       const textMetrics = ctx.measureText(point.text || '(text)');
@@ -229,6 +493,43 @@ export default function PdfCoordinateViewer() {
     return null;
   };
 
+  // Function to check if mouse is over a label
+  const getLabelAtPosition = (x: number, y: number): Point | null => {
+    if (!showLabels) return null;
+    
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+
+    const currentPagePoints = points.filter((p) => p.page === pageNumber);
+    
+    for (const point of currentPagePoints) {
+      const xCanvas = point.xPt * scale;
+      const yCanvas = point.yPt * scale;
+      
+      const ctx = canvas.getContext("2d");
+      if (!ctx) continue;
+      
+      ctx.font = `bold ${Math.max(10, point.fontSize * scale * 0.6)}px Arial, sans-serif`;
+      const globalIndex = points.findIndex(p => p.id === point.id);
+      const labelText = `#${globalIndex + 1}`;
+      const labelMetrics = ctx.measureText(labelText);
+      const labelWidth = labelMetrics.width;
+      const labelHeight = Math.max(10, point.fontSize * scale * 0.6);
+      const padding = 3;
+      const labelY = yCanvas - point.fontSize * scale - 2;
+      
+      // Check if mouse is within label bounds
+      if (x >= xCanvas - padding && 
+          x <= xCanvas - padding + labelWidth + padding * 2 &&
+          y >= labelY - labelHeight - padding &&
+          y <= labelY - labelHeight - padding + labelHeight + padding * 2) {
+        return point;
+      }
+    }
+    
+    return null;
+  };
+
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -249,9 +550,17 @@ export default function PdfCoordinateViewer() {
           : p
       ));
     } else {
-      // Check if hovering over text and change cursor
-      const pointAtMouse = getPointAtPosition(xCss, yCss);
-      canvas.style.cursor = pointAtMouse ? 'move' : 'crosshair';
+      // Check if hovering over label first
+      const labelAtMouse = getLabelAtPosition(xCss, yCss);
+      if (labelAtMouse) {
+        setHoveredLabel(labelAtMouse.id);
+        canvas.style.cursor = 'help';
+      } else {
+        setHoveredLabel(null);
+        // Check if hovering over text and change cursor
+        const pointAtMouse = getPointAtPosition(xCss, yCss);
+        canvas.style.cursor = pointAtMouse ? 'move' : 'crosshair';
+      }
     }
     
     const { xMm, yMm } = cssToMm(xCss, yCss);
@@ -273,16 +582,24 @@ export default function PdfCoordinateViewer() {
     
     const pointAtMouse = getPointAtPosition(xCss, yCss);
     if (pointAtMouse) {
-      // Start dragging
+      // Select and start dragging
+      setSelectedPoint(pointAtMouse.id);
       setDragging(pointAtMouse.id);
       const pointXCss = pointAtMouse.xPt * scale;
       const pointYCss = pointAtMouse.yPt * scale;
       setDragOffset({ x: xCss - pointXCss, y: yCss - pointYCss });
       e.preventDefault(); // Prevent text selection
+    } else {
+      // Deselect if clicking on empty area
+      setSelectedPoint(null);
     }
   };
 
   const handlePointerUp = () => {
+    if (dragging) {
+      // Save to history after dragging
+      saveToHistory(points);
+    }
     setDragging(null);
   };
 
@@ -313,8 +630,8 @@ export default function PdfCoordinateViewer() {
     const xMm = xPt * PT_TO_MM;
     const yMm = yPt * PT_TO_MM;
 
-    setPoints((prev) => [
-      ...prev,
+    const newPoints = [
+      ...points,
       {
         id: crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`,
         page: pageNumber,
@@ -327,15 +644,36 @@ export default function PdfCoordinateViewer() {
         textAlign: textAlign,
         fontWeight: fontWeight
       },
-    ]);
+    ];
+    setPoints(newPoints);
+    saveToHistory(newPoints);
   };
 
-  const resetPoints = () => setPoints([]);
-  const removePoint = (id: string) => setPoints((prev) => prev.filter((p) => p.id !== id));
+  const resetPoints = () => {
+    setPoints([]);
+    setHistory([]);
+    setHistoryIndex(-1);
+    setSelectedPoint(null);
+    // Clear localStorage when resetting
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch (error) {
+        console.error('Failed to clear localStorage:', error);
+      }
+    }
+  };
+  const removePoint = (id: string) => {
+    const newPoints = points.filter((p) => p.id !== id);
+    setPoints(newPoints);
+    saveToHistory(newPoints);
+    if (selectedPoint === id) setSelectedPoint(null);
+  };
   const updatePointText = (id: string, text: string) => setPoints((prev) => prev.map((p) => (p.id === id ? { ...p, text } : p)));
   const updatePointFontSize = (id: string, newFontSize: number) => setPoints((prev) => prev.map((p) => (p.id === id ? { ...p, fontSize: newFontSize } : p)));
   const updatePointTextAlign = (id: string, newTextAlign: 'left' | 'center' | 'right') => setPoints((prev) => prev.map((p) => (p.id === id ? { ...p, textAlign: newTextAlign } : p)));
   const updatePointFontWeight = (id: string, newFontWeight: 'normal' | 'bold') => setPoints((prev) => prev.map((p) => (p.id === id ? { ...p, fontWeight: newFontWeight } : p)));
+  const updatePointLabel = (id: string, label: string) => setPoints((prev) => prev.map((p) => (p.id === id ? { ...p, label: label || undefined } : p)));
   
   // Functions to reorder points
   const movePointUp = (id: string) => {
@@ -493,6 +831,17 @@ export default function PdfCoordinateViewer() {
           </div>
 
           <div className="flex items-center gap-2 rounded-2xl border bg-white px-3 py-2 shadow-sm">
+            <button
+              className={`px-3 py-1 rounded text-sm font-medium ${showLabels ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-600'}`}
+              onClick={() => setShowLabels(!showLabels)}
+              title="Toggle Order Number Labels"
+            >
+              #
+            </button>
+            <span className="text-xs text-slate-600">{showLabels ? 'Labels On' : 'Labels Off'}</span>
+          </div>
+
+          <div className="flex items-center gap-2 rounded-2xl border bg-white px-3 py-2 shadow-sm">
             <span className="text-sm font-medium text-slate-700">Scale</span>
             <input
               type="number"
@@ -519,13 +868,6 @@ export default function PdfCoordinateViewer() {
               <span className="text-xs text-slate-600 font-medium">/ {numPages}</span>
             </div>
           )}
-
-          <div className="ml-auto grid grid-cols-2 gap-3 rounded-2xl border bg-white px-4 py-2 shadow-sm">
-            <div className="text-xs text-slate-700 font-medium">X (mm)</div>
-            <div className="text-right font-mono text-slate-900 font-semibold">{coords.xMm.toFixed(2)}</div>
-            <div className="text-xs text-slate-700 font-medium">Y (mm)</div>
-            <div className="text-right font-mono text-slate-900 font-semibold">{coords.yMm.toFixed(2)}</div>
-          </div>
         </div>
 
         {/* Main split layout: canvas left, points panel right */}
@@ -567,6 +909,25 @@ export default function PdfCoordinateViewer() {
                       className="absolute -ml-1 -mt-1 h-2 w-2 rounded-full border bg-white"
                       style={{ left: `${coords.xCss}px`, top: `${coords.yCss}px` }}
                     />
+                    
+                    {/* Coordinate tooltip following cursor */}
+                    <div
+                      className="absolute bg-gray-900/90 text-white text-xs px-3 py-2 rounded-lg shadow-lg backdrop-blur-sm"
+                      style={{
+                        left: `${coords.xCss + 15}px`,
+                        top: `${coords.yCss + 15}px`,
+                        transform: coords.xCss > (canvasRef.current?.clientWidth || 0) - 150 ? 'translateX(-100%) translateX(-30px)' : 'none'
+                      }}
+                    >
+                      <div className="flex gap-3 font-mono">
+                        <div>
+                          <span className="text-gray-400">X:</span> <span className="font-semibold">{coords.xMm.toFixed(2)}</span> mm
+                        </div>
+                        <div>
+                          <span className="text-gray-400">Y:</span> <span className="font-semibold">{coords.yMm.toFixed(2)}</span> mm
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>
@@ -636,8 +997,11 @@ export default function PdfCoordinateViewer() {
                         draggedItem === p.id ? 'opacity-50 scale-95' : ''
                       } ${
                         dragOverItem === p.id ? 'border-blue-400 bg-blue-50' : ''
+                      } ${
+                        selectedPoint === p.id ? 'border-blue-500 bg-blue-50 shadow-md' : ''
                       }`}
                       draggable
+                      onClick={() => setSelectedPoint(p.id)}
                       onDragStart={(e) => handleDragStart(e, p.id)}
                       onDragEnd={handleDragEnd}
                       onDragOver={(e) => handleDragOver(e, p.id)}
@@ -653,10 +1017,20 @@ export default function PdfCoordinateViewer() {
                           <button className="rounded-md border px-2 py-1 text-xs text-slate-800 font-medium hover:bg-gray-50" onClick={() => removePoint(p.id)}>Remove</button>
                         </div>
                       </div>
+                      <div className="mb-2 flex items-center gap-2">
+                        <span className="text-xs text-slate-700 font-medium">Label:</span>
+                        <input
+                          className="flex-1 rounded-md border px-2 py-1 text-xs text-slate-800"
+                          value={p.label || ''}
+                          onChange={(e) => updatePointLabel(p.id, e.target.value)}
+                          placeholder={`#${i + 1}`}
+                        />
+                      </div>
                       <input
                         className="mb-2 w-full rounded-md border px-2 py-1 text-sm text-slate-800"
                         value={p.text}
                         onChange={(e) => updatePointText(p.id, e.target.value)}
+                        placeholder="Text content"
                       />
                       <div className="mb-2 flex items-center gap-2">
                         <span className="text-xs text-slate-700 font-medium">Font Size:</span>
@@ -705,8 +1079,34 @@ export default function PdfCoordinateViewer() {
                           <input
                             type="number"
                             className="w-full rounded-md border px-2 py-1 text-xs text-slate-800"
-                            value={p.xMm.toFixed(2)}
-                            onChange={(e) => updatePointPosition(p.id, Number(e.target.value) || 0, p.yMm)}
+                            value={editingPositions[p.id]?.x ?? p.xMm.toFixed(2)}
+                            onChange={(e) => setEditingPositions(prev => ({
+                              ...prev,
+                              [p.id]: { x: e.target.value, y: editingPositions[p.id]?.y ?? p.yMm.toFixed(2) }
+                            }))}
+                            onBlur={(e) => {
+                              const value = Number(e.target.value);
+                              if (!isNaN(value)) {
+                                updatePointPosition(p.id, value, p.yMm);
+                              }
+                              setEditingPositions(prev => {
+                                const { [p.id]: _, ...rest } = prev;
+                                return rest;
+                              });
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                const value = Number((e.target as HTMLInputElement).value);
+                                if (!isNaN(value)) {
+                                  updatePointPosition(p.id, value, p.yMm);
+                                }
+                                setEditingPositions(prev => {
+                                  const { [p.id]: _, ...rest } = prev;
+                                  return rest;
+                                });
+                                (e.target as HTMLInputElement).blur();
+                              }
+                            }}
                             step={0.1}
                           />
                           <span className="text-xs text-slate-600">mm</span>
@@ -716,8 +1116,34 @@ export default function PdfCoordinateViewer() {
                           <input
                             type="number"
                             className="w-full rounded-md border px-2 py-1 text-xs text-slate-800"
-                            value={p.yMm.toFixed(2)}
-                            onChange={(e) => updatePointPosition(p.id, p.xMm, Number(e.target.value) || 0)}
+                            value={editingPositions[p.id]?.y ?? p.yMm.toFixed(2)}
+                            onChange={(e) => setEditingPositions(prev => ({
+                              ...prev,
+                              [p.id]: { x: editingPositions[p.id]?.x ?? p.xMm.toFixed(2), y: e.target.value }
+                            }))}
+                            onBlur={(e) => {
+                              const value = Number(e.target.value);
+                              if (!isNaN(value)) {
+                                updatePointPosition(p.id, p.xMm, value);
+                              }
+                              setEditingPositions(prev => {
+                                const { [p.id]: _, ...rest } = prev;
+                                return rest;
+                              });
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                const value = Number((e.target as HTMLInputElement).value);
+                                if (!isNaN(value)) {
+                                  updatePointPosition(p.id, p.xMm, value);
+                                }
+                                setEditingPositions(prev => {
+                                  const { [p.id]: _, ...rest } = prev;
+                                  return rest;
+                                });
+                                (e.target as HTMLInputElement).blur();
+                              }
+                            }}
                             step={0.1}
                           />
                           <span className="text-xs text-slate-600">mm</span>
@@ -737,8 +1163,8 @@ export default function PdfCoordinateViewer() {
                 <button
                   className="rounded-md border px-3 py-1 text-sm text-slate-800 font-medium hover:bg-gray-50"
                   onClick={() => {
-                    const csv = ["order,page,text,font_size,text_align,font_weight,x_mm,y_mm"].concat(
-                      points.map((p, i) => `${i + 1},${p.page},"${(p.text || "").replaceAll('"', '""')}",${p.fontSize},${p.textAlign},${p.fontWeight},${p.xMm.toFixed(3)},${p.yMm.toFixed(3)}`)
+                    const csv = ["order,page,label,text,font_size,text_align,font_weight,x_mm,y_mm"].concat(
+                      points.map((p, i) => `${i + 1},${p.page},"${(p.label || `#${i + 1}`).replaceAll('"', '""')}","${(p.text || "").replaceAll('"', '""')}",${p.fontSize},${p.textAlign},${p.fontWeight},${p.xMm.toFixed(3)},${p.yMm.toFixed(3)}`)
                     ).join("\n");
                     const blob = new Blob([csv], { type: "text/csv" });
                     const url = URL.createObjectURL(blob);
@@ -756,9 +1182,23 @@ export default function PdfCoordinateViewer() {
           </aside>
         </div>
 
-        <p className="mt-3 text-xs text-slate-500">
-          Hint: Hold <kbd className="rounded border px-1">Ctrl</kbd> + scroll to zoom. Coordinates start from the top-left of the page. ข้อความที่บันทึกไว้จะสเกลตามหน้าปัจจุบันอัตโนมัติ. ลากไอคอน ⋮⋮ เพื่อเปลี่ยนลำดับรายการ.
-        </p>
+        <div className="mt-3 space-y-2">
+          <p className="text-xs text-slate-500">
+            Hint: Hold <kbd className="rounded border px-1">Ctrl</kbd> + scroll to zoom. Coordinates start from the top-left of the page. ข้อความที่บันทึกไว้จะสเกลตามหน้าปัจจุบันอัตโนมัติ. ลากไอคอน ⋮⋮ เพื่อเปลี่ยนลำดับรายการ.
+          </p>
+          <div className="text-xs text-slate-600 bg-slate-100 rounded-lg p-3">
+            <div className="font-semibold mb-2">Keyboard Shortcuts:</div>
+            <div className="grid grid-cols-2 gap-x-4 gap-y-1">
+              <div><kbd className="rounded border px-1 bg-white">Cmd/Ctrl+C</kbd> Copy selected</div>
+              <div><kbd className="rounded border px-1 bg-white">Cmd/Ctrl+V</kbd> Paste</div>
+              <div><kbd className="rounded border px-1 bg-white">Cmd/Ctrl+Z</kbd> Undo</div>
+              <div><kbd className="rounded border px-1 bg-white">Cmd/Ctrl+Shift+Z</kbd> Redo</div>
+              <div><kbd className="rounded border px-1 bg-white">Arrow Keys</kbd> Move selected (hold Shift for 10mm)</div>
+              <div><kbd className="rounded border px-1 bg-white">Delete/Backspace</kbd> Delete selected</div>
+              <div><kbd className="rounded border px-1 bg-white">Esc</kbd> Deselect</div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );
