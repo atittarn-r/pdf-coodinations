@@ -1,7 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  // Build a standalone server output so the Docker image can run with minimal runtime deps.
+  output: "standalone",
 };
 
 export default nextConfig;

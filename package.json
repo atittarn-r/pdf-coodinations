@@ -6,11 +6,12 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "postinstall": "node scripts/fix-pdfjs-assets.js"
   },
   "dependencies": {
     "next": "16.0.0",
-    "pdfjs-dist": "^5.4.296",
+    "pdfjs-dist": "5.4.296",
     "react": "19.2.0",
     "react-dom": "19.2.0"
   },
